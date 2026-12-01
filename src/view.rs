@@ -305,7 +305,7 @@ struct Term;
 impl Term {
     fn enter() -> R<Term> {
         terminal::enable_raw_mode()?;
-        execute!(stdout(), terminal::EnterAlternateScreen, cursor::Hide, event::EnableMouseCapture)?;
+        execute!(stdout(), terminal::EnterAlternateScreen, cursor::Hide, event::EnableMouseCapture, event::EnableBracketedPaste)?;
         Ok(Term)
     }
 }
@@ -317,7 +317,7 @@ impl Drop for Term {
         for id in chrome_ids() {
             let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
         }
-        let _ = execute!(out, event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = execute!(out, event::DisableBracketedPaste, event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -580,6 +580,7 @@ struct View {
     url_input: Option<UrlEdit>,
     /// When, where, and the click count (1-3) of the last left press.
     last_click: (Instant, u16, u16, u8),
+    drag: Option<Value>,
 }
 
 impl View {
@@ -610,7 +611,10 @@ impl View {
             }
             _ => None,
         };
-        let p = page::resolve(&self.cfg, tab_n, self.owner.is_some())?;
+        let mut p = page::resolve(&self.cfg, tab_n, self.owner.is_some())?;
+        let sid = p.session.clone();
+        drop(p.cdp.call("Input.setInterceptDrags", json!({ "enabled": true }), Some(&sid)));
+        self.drag = None;
         self.tab = Some(p.tab.id.clone());
         self.page = Some(p);
         Ok(())
@@ -682,8 +686,9 @@ impl View {
         if title != self.title {
             // The pane header (herdr desktop and TUI) shows the terminal title.
             let clean: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
-            let name = if clean.is_empty() { "Browser".to_string() } else { format!("Browser · {clean}") };
+            let name = if clean.is_empty() { "Browser".to_string() } else { clean };
             self.write(format!("\x1b]2;{name}\x07").into_bytes());
+            std::thread::spawn(move || crate::host::name_own_tab(&name));
         }
         self.title = title;
     }
@@ -950,6 +955,17 @@ impl View {
         self.refresh_header();
     }
 
+    fn drag_event(&mut self, kind: &str, x: f64, y: f64) -> R<()> {
+        let (Some(p), Some(data)) = (self.page.as_mut(), self.drag.clone()) else { return Ok(()) };
+        let sid = p.session.clone();
+        p.cdp.call("Input.dispatchDragEvent", json!({ "type": kind, "x": x, "y": y, "data": data }), Some(&sid))?;
+        Ok(())
+    }
+
+    fn take_new_drag(&mut self) -> Option<Value> {
+        self.page.as_mut().and_then(|p| p.cdp.drags.pop().inspect(|_| p.cdp.drags.clear()))
+    }
+
     fn mouse(&mut self, kind: &str, x: f64, y: f64, buttons: u8, clicks: u8, wheel: f64) -> R<()> {
         let Some(p) = self.page.as_mut() else { return Ok(()) };
         let mut params = json!({ "type": kind, "x": x, "y": y, "button": if buttons > 0 || kind != "mouseMoved" { "left" } else { "none" }, "buttons": buttons, "clickCount": clicks });
@@ -959,6 +975,51 @@ impl View {
         let sid = p.session.clone();
         p.cdp.call("Input.dispatchMouseEvent", params, Some(&sid))?;
         Ok(())
+    }
+
+    fn paste_clipboard(&mut self) {
+        match self.try_paste_clipboard() {
+            Ok(what) => self.say(format!("pasted {what}")),
+            Err(e) => self.say(format!("paste failed: {e}")),
+        }
+    }
+
+    fn try_paste_clipboard(&mut self) -> R<String> {
+        use base64::Engine;
+        let Some(p) = self.page.as_mut() else { return Err("no page".into()) };
+        let (image, html, text) = read_clipboard();
+        if image.is_none() && html.is_none() && text.is_none() {
+            return Err("clipboard is empty".into());
+        }
+        let b64 = image.as_ref().map(|i| base64::engine::general_purpose::STANDARD.encode(i));
+        let js = format!(
+            r#"(() => {{
+  const img = {img}, html = {html}, text = {text};
+  let d = document, t = d.activeElement;
+  while (t && (t.tagName === "IFRAME" || t.tagName === "FRAME")) {{
+    try {{ d = t.contentDocument; t = d.activeElement; }} catch (e) {{ break; }}
+  }}
+  t = t || d.body;
+  const dt = new DataTransfer();
+  if (img) {{
+    const b = atob(img), u = new Uint8Array(b.length);
+    for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    dt.items.add(new File([u], "clipboard.png", {{ type: "image/png" }}));
+  }}
+  if (html) dt.setData("text/html", html);
+  if (text) dt.setData("text/plain", text);
+  const ev = new ClipboardEvent("paste", {{ clipboardData: dt, bubbles: true, cancelable: true }});
+  t.dispatchEvent(ev);
+  if (!ev.defaultPrevented && text) d.execCommand("insertText", false, text);
+  return img ? "image" : html ? "rich text" : "text";
+}})()"#,
+            img = serde_json::to_string(&b64)?,
+            html = serde_json::to_string(&html)?,
+            text = serde_json::to_string(&text)?,
+        );
+        let sid = p.session.clone();
+        let r = p.cdp.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true, "userGesture": true }), Some(&sid))?;
+        Ok(r.pointer("/result/value").and_then(Value::as_str).unwrap_or("clipboard").to_string())
     }
 
     fn key(&mut self, k: KeyEvent) -> R<()> {
@@ -1110,6 +1171,10 @@ impl View {
             }
             return Ok(true);
         }
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('v') {
+            self.paste_clipboard();
+            return Ok(true);
+        }
         if k.modifiers.contains(KeyModifiers::CONTROL)
             && let KeyCode::Char(c) = k.code
         {
@@ -1173,14 +1238,35 @@ impl View {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.url_input = None; // clicking the page leaves the address bar
         }
-        let Some((x, y)) = self.to_page(m.column, m.row) else { return Ok(true) };
+        let Some((x, y)) = self.to_page(m.column, m.row) else {
+            if m.kind == MouseEventKind::Up(MouseButton::Left) && self.drag.is_some() {
+                self.drag_event("dragCancel", 0.0, 0.0)?;
+                self.drag = None;
+            }
+            return Ok(true);
+        };
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
                 self.mouse("mouseMoved", x, y, 0, 0, 0.0)?;
                 self.mouse("mousePressed", x, y, 1, clicks, 0.0)?;
             }
-            MouseEventKind::Up(MouseButton::Left) => self.mouse("mouseReleased", x, y, 0, 1, 0.0)?,
-            MouseEventKind::Drag(MouseButton::Left) => self.mouse("mouseMoved", x, y, 1, 0, 0.0)?,
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.drag.is_some() {
+                    self.drag_event("drop", x, y)?;
+                    self.drag = None;
+                }
+                self.mouse("mouseReleased", x, y, 0, 1, 0.0)?
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => self.drag_event("dragOver", x, y)?,
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.mouse("mouseMoved", x, y, 1, 0, 0.0)?;
+                if let Some(data) = self.take_new_drag() {
+                    self.drag = Some(data);
+                    self.drag_event("dragEnter", x, y)?;
+                    self.drag_event("dragOver", x, y)?;
+                }
+            }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let d = if m.kind == MouseEventKind::ScrollDown { 120.0 } else { -120.0 };
                 let sum = self.wheel.map_or(0.0, |w| w.2);
@@ -1227,6 +1313,7 @@ pub fn run(cfg: Config) -> R<()> {
         message_at: Instant::now(),
         url_input: None,
         last_click: (Instant::now(), u16::MAX, u16::MAX, 0),
+        drag: None,
     };
     if v.renderer == Renderer::Kitty {
         let _ = v.upload_icons();
@@ -1293,6 +1380,10 @@ fn event_loop(v: &mut View, rx: &Receiver<Msg>) -> R<()> {
             let res = match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => v.on_key(k),
                 Event::Mouse(m) => v.on_mouse(m),
+                Event::Paste(_) => {
+                    v.paste_clipboard();
+                    Ok(true)
+                }
                 Event::Resize(..) => {
                     // relayout_if_resized repaints; the tick restarts the stream at the new size.
                     last_tick = Instant::now() - Duration::from_secs(10);
@@ -1427,4 +1518,33 @@ mod tests {
         let s = octant_stream_size(40, 30, false);
         assert_eq!(s.viewport, (640, 960));
     }
+}
+
+fn read_clipboard() -> (Option<Vec<u8>>, Option<String>, Option<String>) {
+    use std::process::Command;
+    let osa = |expr: &str| -> Option<String> {
+        let out = Command::new("osascript").args(["-e", expr]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let unhex = |s: String, tag: &str| -> Option<Vec<u8>> {
+        let h = s.strip_prefix(&format!("«data {tag}"))?.strip_suffix('»')?;
+        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect()
+    };
+    let info = osa("clipboard info").unwrap_or_default();
+    let image = if info.contains("PNGf") {
+        osa("the clipboard as «class PNGf»").and_then(|s| unhex(s, "PNGf"))
+    } else {
+        None
+    };
+    let html = if info.contains("HTML") {
+        osa("the clipboard as «class HTML»").and_then(|s| unhex(s, "HTML")).map(|b| String::from_utf8_lossy(&b).into_owned())
+    } else {
+        None
+    };
+    let text = Command::new("pbpaste")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .filter(|t| !t.is_empty());
+    (image, html, text)
 }

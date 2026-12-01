@@ -437,7 +437,7 @@ fn install_desktop() -> R<String> {
 }
 
 // herdr desktop on Windows uses ctrl shortcuts, and ctrl-shift-b toggles its sidebar.
-pub(crate) const MENU_KEY: &str = if cfg!(windows) { "ctrl-alt-b" } else { "cmd-shift-b" };
+pub(crate) const MENU_KEY: &str = if cfg!(windows) { "ctrl-alt-b" } else { "cmd-shift-f" };
 pub(crate) const MENU_ACTION: &str = "mod.open:herdr-web-browser";
 
 #[derive(Debug, PartialEq)]
@@ -782,28 +782,8 @@ fn run(cli: Cli) -> R<()> {
             let text = if done.is_empty() { "nothing to remove".to_string() } else { done.join("\n") };
             print(j, text, json!({ "removed": done }));
         }
-        Cmd::View { own_tab } => {
-            if own_tab
-                && page::OWNER.get().is_none()
-                && let Some(me) = page::caller_pane()
-            {
-                let _ = page::OWNER.set(me);
-                // A fresh tab opens on the home page; loading it in the background lets the view
-                // appear at once. Failing (offline) just leaves the blank tab.
-                let mut p = page::resolve(&cfg, None, true)?;
-                if p.tab.url == "about:blank" {
-                    let home = cfg.home_page().to_string();
-                    std::thread::spawn(move || drop(p.navigate(&home)));
-                }
-            }
-            view::run(cfg)?
-        }
-        Cmd::MenuOpen => {
-            if !host::split_beside_agent()? {
-                let _ = page::OWNER.set(page::caller_pane().ok_or("no herdr terminal")?);
-                view::run(cfg)?
-            }
-        }
+        Cmd::View { own_tab } => view_cmd(&cfg, own_tab)?,
+        Cmd::MenuOpen => view_cmd(&cfg, true)?,
         Cmd::Show => {
             let msg = host::open_view(host::host(), page::caller_pane().as_deref())?;
             print(j, msg.clone(), json!({ "message": msg }));
@@ -893,4 +873,21 @@ mod tests {
         assert_eq!(bind_menu_key(&mut doc).unwrap(), MenuKey::AlreadyBound);
         assert!(doc["global"].get(MENU_KEY).is_none());
     }
+}
+
+fn view_cmd(cfg: &state::Config, own_tab: bool) -> R<()> {
+    if own_tab
+        && page::OWNER.get().is_none()
+        && let Some(me) = page::caller_pane()
+    {
+        let _ = page::OWNER.set(me);
+        // A fresh tab opens on the home page; loading it in the background lets the view
+        // appear at once. Failing (offline) just leaves the blank tab.
+        let mut p = page::resolve(cfg, None, true)?;
+        if p.tab.url == "about:blank" {
+            let home = cfg.home_page().to_string();
+            std::thread::spawn(move || drop(p.navigate(&home)));
+        }
+    }
+    view::run(cfg.clone())
 }

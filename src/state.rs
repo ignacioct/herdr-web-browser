@@ -65,7 +65,7 @@ pub fn profile_dir() -> PathBuf {
     state_dir().join("profile")
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub default_agent: Option<String>,

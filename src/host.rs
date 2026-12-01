@@ -223,14 +223,17 @@ pub fn open_view(host: Host, owner: Option<&str>) -> R<String> {
             }
             let mut args = vec!["do".to_string(), "pane.split".into(), "--direction".into(), "right".into()];
             if let Some(o) = owner
-                && let Some((_, p)) = desktop_place(&run("herdr-app", &["ls"])?, o)
+                && let Some(p) = desktop_pane(&run("herdr-app", &["ls"])?, o)
             {
                 args.extend(["--pane".into(), p]);
             }
             args.extend(["--argv".into(), serde_json::to_string(&argv)?]);
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let v = run("herdr-app", &refs)?;
-            Ok(format!("live view in terminal {}", v["terminal"].as_str().unwrap_or("?")))
+            if let Some(o) = owner {
+                drop(run("herdr-app", &["do", "pane.focus", "--terminal", o]));
+            }
+            Ok(format!("live view right of you, terminal {}", v["terminal"].as_str().unwrap_or("?")))
         }
         Host::Tui => {
             let mut args = vec!["pane", "split", "--direction", "right", "--no-focus"];
@@ -264,52 +267,24 @@ fn sh_word(a: &str) -> String {
     }
 }
 
-/// The herdr desktop tab and pane that hold `terminal`, from `herdr-app ls`.
-fn desktop_place(ls: &Value, terminal: &str) -> Option<(String, String)> {
+fn desktop_pane(ls: &Value, terminal: &str) -> Option<String> {
     ls["spaces"].as_array()?.iter().flat_map(|sp| sp["tabs"].as_array().into_iter().flatten()).find_map(|tab| {
         let t = tab["terminals"].as_array()?.iter().find(|t| t["terminal"] == terminal)?;
-        Some((s(tab, "id"), s(t, "pane"))).filter(|(_, p)| !p.is_empty())
+        Some(s(t, "pane")).filter(|p| !p.is_empty())
     })
 }
 
-/// The agent the + menu's browser should sit beside: one in the space the menu opened it in
-/// (`me`'s), outside `me`'s own new tab. The last focused agent wins when it's there; herdr
-/// remembers it across spaces, so on its own it can pull the browser into another space.
-fn agent_beside(ls: &Value, last_focused: Option<&str>, me: &str) -> Option<String> {
-    let mine = |tab: &Value| tab["terminals"].as_array().into_iter().flatten().any(|t| t["terminal"] == me);
-    let space = ls["spaces"].as_array()?.iter().find(|sp| sp["tabs"].as_array().into_iter().flatten().any(mine))?;
-    let agents: Vec<String> = space["tabs"]
-        .as_array()?
-        .iter()
-        .filter(|tab| !mine(tab))
-        .flat_map(|tab| tab["terminals"].as_array().into_iter().flatten())
-        .filter(|t| t["status"].is_string())
-        .map(|t| s(t, "terminal"))
-        .collect();
-    last_focused.filter(|a| agents.iter().any(|x| x == a)).map(str::to_string).or_else(|| agents.into_iter().next())
+fn own_tab(ls: &Value, terminal: &str) -> Option<String> {
+    ls["spaces"].as_array()?.iter().flat_map(|sp| sp["tabs"].as_array().into_iter().flatten()).find_map(|tab| {
+        let ts = tab["terminals"].as_array()?;
+        (ts.len() == 1 && ts[0]["terminal"] == terminal).then(|| s(tab, "id"))
+    })
 }
 
-/// herdr desktop's + menu always starts programs in a new tab. Move the browser into a
-/// split right of an agent in the same space instead and close that tab. Returns false
-/// (stay put) when there's no agent to sit beside.
-/// ponytail: "last focused agent" stands in for "the tab you were on"; herdr reports no tab history.
-pub fn split_beside_agent() -> R<bool> {
-    let me = env("HC_TERMINAL_ID").ok_or("not in a herdr desktop terminal")?;
-    let status = run("herdr-app", &["status"])?;
-    let ls = run("herdr-app", &["ls"])?;
-    let Some(agent) = agent_beside(&ls, status["agent"].as_str(), &me) else { return Ok(false) };
-    let (Some((_, pane)), Some((my_tab, _))) = (desktop_place(&ls, &agent), desktop_place(&ls, &me)) else {
-        return Ok(false);
-    };
-    let exe = state::own_exe()?.display().to_string();
-    let argv = serde_json::to_string(&[exe.as_str(), "view", "--own-tab"])?;
-    let made = run("herdr-app", &["do", "pane.split", "--direction", "right", "--pane", &pane, "--argv", &argv])?;
-    if let Some(t) = made["terminal"].as_str() {
-        drop(run("herdr-app", &["do", "pane.focus", "--terminal", t]));
-    }
-    // Last: closing this tab ends this process.
-    run("herdr-app", &["do", "tab.close", "--id", &my_tab, "--confirmed", "true"])?;
-    Ok(true)
+pub fn name_own_tab(name: &str) {
+    let Some(me) = env("HC_TERMINAL_ID") else { return };
+    let Some(tab) = run("herdr-app", &["ls"]).ok().and_then(|ls| own_tab(&ls, &me)) else { return };
+    drop(run("herdr-app", &["do", "tab.rename", "--id", &tab, "--name", name]));
 }
 
 /// A running live view for `owner`, so `show` doesn't open a second one.
@@ -366,26 +341,13 @@ mod tests {
     }
 
     #[test]
-    fn menu_browser_stays_in_its_space() {
-        let v = json!({ "spaces": [
-            { "id": "sp1", "tabs": [{ "terminals": [{ "terminal": "t6", "status": "idle", "app": "claude-code" }] }] },
-            { "id": "sp2", "tabs": [
-                { "terminals": [
-                    { "terminal": "t4", "status": null, "app": null },
-                    { "terminal": "t3", "status": "working", "app": "codex" },
-                    { "terminal": "t5", "status": "idle", "app": "claude-code" } ] },
-                { "terminals": [
-                    { "terminal": "t9", "status": null, "app": null },
-                    { "terminal": "t7", "status": "idle", "app": "claude-code" } ] } ] } ] });
-        // Last focused agent is in another space: pick one in the browser's space instead.
-        assert_eq!(agent_beside(&v, Some("t6"), "t9").as_deref(), Some("t3"));
-        // Last focused agent is in this space: it wins.
-        assert_eq!(agent_beside(&v, Some("t5"), "t9").as_deref(), Some("t5"));
-        assert_eq!(agent_beside(&v, None, "t9").as_deref(), Some("t3"));
-        // Never an agent in the browser's own tab: closing that tab would close it too.
-        assert_eq!(agent_beside(&v, Some("t7"), "t9").as_deref(), Some("t3"));
-        // No agent beside it in its own space: stay put.
-        assert_eq!(agent_beside(&v, Some("t3"), "t6"), None);
+    fn only_a_tab_of_its_own_is_renamed() {
+        let v = json!({ "spaces": [{ "id": "sp1", "tabs": [
+            { "id": "tb1", "terminals": [{ "terminal": "t3" }, { "terminal": "t4" }] },
+            { "id": "tb2", "terminals": [{ "terminal": "t5" }] } ] }] });
+        assert_eq!(own_tab(&v, "t5").as_deref(), Some("tb2"));
+        assert_eq!(own_tab(&v, "t4"), None);
+        assert_eq!(desktop_pane(&json!({ "spaces": [{ "tabs": [{ "terminals": [{ "terminal": "t4", "pane": "p9" }] }] }] }), "t4").as_deref(), Some("p9"));
     }
 
     #[test]

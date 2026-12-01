@@ -11,6 +11,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Cdp {
     ws: WebSocket<TcpStream>,
     next_id: u64,
+    pub drags: Vec<Value>,
 }
 
 impl Cdp {
@@ -21,7 +22,7 @@ impl Cdp {
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let (ws, _) = tungstenite::client(url, stream).map_err(|e| format!("CDP handshake: {e}"))?;
-        Ok(Cdp { ws, next_id: 0 })
+        Ok(Cdp { ws, next_id: 0, drags: Vec::new() })
     }
 
     pub fn call(&mut self, method: &str, params: Value, session: Option<&str>) -> R<Value> {
@@ -63,6 +64,9 @@ impl Cdp {
             }
             let Some(v) = self.next_message(left)? else { continue };
             if v.get("id").and_then(Value::as_u64) != Some(id) {
+                if v["method"] == "Input.dragIntercepted" {
+                    self.drags.push(v["params"]["data"].clone());
+                }
                 continue; // an event or another reply
             }
             if let Some(err) = v.get("error") {
